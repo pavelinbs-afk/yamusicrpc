@@ -2,7 +2,7 @@
 
 Обычное приложение для Windows: Без командной строки и без лишних окон.
 
-[Скачать для версии 5.128 и выше](https://github.com/pavelinbs-afk/yamusicrpc/releases/tag/v2.3.5) | [Скачать для версии 5.127 и ниже](https://github.com/pavelinbs-afk/yamusicrpc/releases/tag/v2.3.0)
+[Скачать для версии 5.128 и выше](https://github.com/pavelinbs-afk/yamusicrpc/releases/tag/v2.3.6) | [Скачать для версии 5.127 и ниже](https://github.com/pavelinbs-afk/yamusicrpc/releases/tag/v2.3.0)
 
 Типы установщиков после **локальной сборки:**
 

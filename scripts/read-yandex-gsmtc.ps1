@@ -92,8 +92,8 @@ function Get-TimelineSeconds($session, [bool]$isPlaying) {
     }
     if ($durSec -and $spanPos.TotalSeconds -ge 0) {
       $posSec = [math]::Max(0, $spanPos.TotalSeconds)
-      # Position — снимок на LastUpdatedTime. YM почти не двигает Position (часто ~0),
-      # пока играет: добавляем возраст LastUpdatedTime, иначе Discord всегда с 0:00.
+      # Position в GSMTC — момент LastUpdatedTime, не «сейчас». У YM он часто стоит около 0,
+      # поэтому пока играет — прибавляем, сколько прошло с последнего обновления.
       if ($isPlaying) {
         try {
           $lastUpdated = $tl.LastUpdatedTime

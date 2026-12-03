@@ -2416,16 +2416,16 @@ function runPowerShellFile(scriptPath, timeoutMs = 15000) {
 
 /** Кэш: запущен ли процесс Яндекс.Музыки (Windows). */
 let ymProcessCache = { at: 0, running: null };
-/** Антидребезг параллельных clear от poller + watchdog. */
+/** Чтобы poller и watchdog не чистили статус одновременно. */
 let ymGoneClearInFlight = false;
-/** Поколение постов моста: clear не должен затирать более новый stamp. */
+/** Счётчик постов моста — clear не должен затереть более свежий тик. */
 let clientBridgePostEpoch = 0;
 
 function clientBridgeFreshMs() {
   return Math.max(Number(runtimeConfig.desktopBrowserPriorityMs) || 12000, 15000);
 }
 
-/** После закрытия YM: короткая пауза на долетающие POST моста (не полные 12–15с). */
+/** После закрытия YM ещё чуть ждём долетающие POST моста. */
 const YM_GONE_BRIDGE_GRACE_MS = 2500;
 
 function isClientBridgeFresh(now = Date.now()) {
@@ -2577,7 +2577,7 @@ async function clearBecauseYandexMusicGone(reason) {
     clearAllPresenceTimers();
     await clearActivityAndResetTrackSession({ silent: false });
 
-    // Мост успел запостить во время clear — не затираем stamp/источник.
+    // Пока чистили статус, мост уже прислал новый тик — оставляем его.
     if (clientBridgePostEpoch !== epochAtStart || lastClientBridgePostAt > stampAtStart) {
       return;
     }
@@ -2966,25 +2966,32 @@ function runHttpServer() {
             return;
           }
           const src = msg.source || 'browser';
+          // Мост «важнее» GSMTC только когда реально играет.
+          // После play YM 5.130 ещё пару секунд врёт paused=true — если из‑за этого
+          // глушить GSMTC, статус в Discord всплывает с опозданием.
+          const clientReportsPlaying = msg.paused !== true;
           if (src === 'client' || src === 'browser' || src === 'web') {
-            lastPrioritySourcePostAt = Date.now();
-            lastBrowserPostAt = lastPrioritySourcePostAt;
             if (src === 'client') {
               const ymProcUp =
                 process.platform !== 'win32' || isYandexMusicProcessRunning();
               if (!ymProcUp && clientBridgeAgeMs() >= YM_GONE_BRIDGE_GRACE_MS) {
-                // Процесс закрыт, grace вышел — не продлеваем stamp и не поднимаем activity.
                 await clearBecauseYandexMusicGone('Яндекс.Музыка закрыта');
                 res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ ok: true, cleared: true, reason: 'ym_closed' }));
                 return;
               }
               if (ymProcUp) {
-                lastClientBridgePostAt = lastPrioritySourcePostAt;
+                // Любой POST моста = «мост жив»; stamp приоритета — только если играет.
+                lastClientBridgePostAt = Date.now();
                 clientBridgePostEpoch += 1;
+                if (clientReportsPlaying) {
+                  lastPrioritySourcePostAt = lastClientBridgePostAt;
+                  lastBrowserPostAt = lastClientBridgePostAt;
+                }
               }
-              // Если процесс уже мёртв, но POST ещё в grace — принимаем трек без сдвига stamp,
-              // иначе закрытие YM бесконечно откладывалось бы каждым долетающим тиком.
+            } else {
+              lastPrioritySourcePostAt = Date.now();
+              lastBrowserPostAt = lastPrioritySourcePostAt;
             }
           }
           // Desktop без живого YM — игнор (GSMTC залипает).
@@ -3036,59 +3043,41 @@ function runHttpServer() {
             coverUrl = upgradeCoverUrl(coverUrl);
             if (!isAllowedCoverUrl(coverUrl)) coverUrl = '';
           }
-          // Мост прислал мелкий CDN (старый 300×300) — добираем HD с Deezer/iTunes в фоне.
+          // Сначала статус, потом картинки: ждать обложку/альбом = лишние секунды в Discord.
           if (coverUrl && isLowResCoverUrl(coverUrl) && title) {
             const cacheKey = [title, artist, album].filter(Boolean).join(' ').toLowerCase();
-            const pendingHd = fetchCoverFromYandexApi(title, artist, album);
-            const quick = (await Promise.race([
-              pendingHd,
-              new Promise((r) => setTimeout(() => r(null), 900)),
-            ])) || '';
-            if (quick) coverUrl = preferSharperCover(coverUrl, quick);
-            else {
-              pendingHd.then((hd) => {
-                if (!hd) return;
-                const sharper = preferSharperCover(coverUrl, hd);
-                if (sharper && sharper !== coverUrl) {
-                  coverCacheSetSafe(cacheKey, sharper, Date.now());
-                }
-              }).catch(() => {});
-            }
+            fetchCoverFromYandexApi(title, artist, album).then((hd) => {
+              if (!hd) return;
+              const sharper = preferSharperCover(coverUrl, hd);
+              if (sharper) coverCacheSetSafe(cacheKey, sharper, Date.now());
+            }).catch(() => {});
           }
-          // Для десктопа без готового URL — ищем обложку (title+artist+album).
-          // coverPath из GSMTC — локальный файл; Discord принимает только HTTPS, поэтому API.
+          // GSMTC даёт только локальный файл обложки — Discord хочет HTTPS, ищем в API.
           if (!coverUrl && title && (src === 'desktop' || src === 'client')) {
             const cacheKey = [title, artist, album].filter(Boolean).join(' ').toLowerCase();
             const cached = coverCache.get(cacheKey);
-            if (cached && cached.url && Date.now() - cached.ts < COVER_CACHE_TTL_MS && !isLowResCoverUrl(cached.url)) {
+            if (cached && cached.url && Date.now() - cached.ts < COVER_CACHE_TTL_MS) {
               coverUrl = upgradeCoverUrl(cached.url);
             } else {
-              // Ждём дольше: иначе Discord успевает получить activity без обложки
-              // (иконка приложения), а поздний cover не пробивает троттлинг.
+              // Чуть подождём тёплый кэш; если нет — шлём трек без обложки, догоним на следующем тике.
               const pending = fetchCoverFromYandexApi(title, artist, album);
               coverUrl = (await Promise.race([
                 pending,
-                new Promise((r) => setTimeout(() => r(null), 1800)),
+                new Promise((r) => setTimeout(() => r(null), 200)),
               ])) || '';
-              if (!coverUrl) {
-                const late = coverCache.get(cacheKey);
-                if (late && late.url && Date.now() - late.ts < COVER_CACHE_TTL_MS) {
-                  coverUrl = upgradeCoverUrl(late.url);
-                }
-              }
+              pending.then((hd) => {
+                if (hd) coverCacheSetSafe(cacheKey, hd, Date.now());
+              }).catch(() => {});
             }
           }
           if (coverUrl) coverUrl = upgradeCoverUrl(coverUrl);
-          // 3-я строка Discord = альбом — если мост не дал album, добираем из Deezer.
+          // Альбом — из кэша сразу; Deezer только прогревает кэш в фоне.
           if (!album && title && artist) {
             const fromCache = albumNameCache.get([title, artist].join(' ').trim().toLowerCase());
             if (fromCache && fromCache.album) {
               album = fromCache.album;
             } else {
-              album = (await Promise.race([
-                fetchAlbumTitleFromDeezer(title, artist),
-                new Promise((r) => setTimeout(() => r(''), 1200)),
-              ])) || '';
+              fetchAlbumTitleFromDeezer(title, artist).catch(() => {});
             }
           }
           if (isYandexAppMarketingTitle(title, artist, album)) {
@@ -3336,11 +3325,8 @@ function runHttpServer() {
                   posSec = loopPos;
                   currentTrackStart = now - posSec * 1000;
                 } else if (!msg.paused) {
-                  /*
-                   * YM через GSMTC часто отдаёт Playing, но positionSec залипает (часто 0.0).
-                   * Раньше это считалось «паузой» → clearActivity через ~1с и статус пропадал.
-                   * Пока PlaybackStatus=Playing — крутим от wall-clock, presence не трогаем.
-                   */
+                  // GSMTC залип на одной секунде (часто 0), но Windows говорит Playing —
+                  // не снимаем статус, двигаем полоску сами по времени.
                   posSec = dur > 0
                     ? Math.min(Math.max(0, expectedSec), dur)
                     : Math.max(0, expectedSec);
@@ -3615,7 +3601,7 @@ function runHttpServer() {
               pausedSinceMs = null;
             }
             // Длительность пришла позже первого кадра — нужно дослать тайм-бар.
-            // Не чиним «тайм-бар» в хвосте: activity без timestamps → Discord показывает 0:00.
+            // Без timestamps Discord рисует 0:00 — в хвосте трека лучше не «чинить» это заново.
             const needTimestampsFix =
               !lastSentHadTimestamps &&
               !timelineAtEnd &&

@@ -702,7 +702,8 @@
         title: dedupeRepeatedText(title),
         artist: dedupeRepeatedText(artist),
         album: dedupeRepeatedText(album),
-        paused: isPlaying(player) === false,
+        // null (неизвестно) ≠ play: иначе на паузе/обновлении UI всплывает ложный playing.
+        paused: isPlaying(player) !== true,
         url,
         coverUrl,
       },

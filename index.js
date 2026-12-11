@@ -185,6 +185,15 @@ let pausedClearBlockedTrackKey = null;
 /** Антидребезг: Vibe UI иногда мигает paused=true и сносит тайм-бар. */
 let pausedSinceMs = null;
 const PAUSE_CONFIRM_MS = 1100;
+/**
+ * После clear на паузе не поднимаем Discord от одного мигания paused=false
+ * (YM/мост так делают при обновлении UI) — ждём стабильный resume или рост позиции.
+ */
+let resumePendingSinceMs = null;
+const RESUME_CONFIRM_MS = 1200;
+/** После clear на паузе GSMTC ещё может врать Playing — не поднимаем desktop сразу. */
+let pauseClearedAtMs = 0;
+const PAUSE_DESKTOP_HOLD_MS = 20000;
 /** Позиция не двигается — считаем паузой/залипанием и скрываем status. */
 let positionStuckSinceMs = null;
 const POSITION_STUCK_CLEAR_MS = 2000;
@@ -1921,11 +1930,17 @@ async function restoreDesiredPresenceAfterReconnect() {
   if (!rpc || !runtimeConfig.rpcEnabled) return;
   const snap = desiredPresence || { kind: 'clear', track: null };
   try {
-    if (snap.kind === 'playing' && snap.track) {
+    // Не поднимаем статус, если локально уже пауза/clear — иначе после reconnect
+    // на 0.5–5с снова вспыхивает «играет».
+    if (
+      snap.kind === 'playing' &&
+      snap.track &&
+      lastSentTrackKey !== '__cleared_pause__' &&
+      lastSentTrackKey !== '__paused__'
+    ) {
       await setActivity(snap.track);
       return;
     }
-    // paused больше не восстанавливаем — в Discord только активное воспроизведение
     await clearActivity({ silent: true });
   } catch (e) {
     logErr('restoreDesiredPresenceAfterReconnect error', e && e.message ? e.message : String(e));
@@ -2686,9 +2701,12 @@ function startDesktopPoller() {
         await clearBecauseYandexMusicGone('Яндекс.Музыка закрыта');
         return;
       }
+      // Свежий мост (в т.ч. paused) важнее GSMTC — иначе на паузе через ~12с
+      // desktop снова поднимает «играет» на 0.5–5с.
       const priorityFresh =
+        isClientBridgeFresh() ||
         Date.now() - Math.max(lastPrioritySourcePostAt, lastBrowserPostAt) <
-        runtimeConfig.desktopBrowserPriorityMs;
+          runtimeConfig.desktopBrowserPriorityMs;
       if (runtimeConfig.preferredSource === 'auto' && priorityFresh) {
         return;
       }
@@ -3015,11 +3033,22 @@ function runHttpServer() {
           }
           if (runtimeConfig.preferredSource === 'auto' && src === 'desktop') {
             const fresh =
+              isClientBridgeFresh() ||
               Date.now() - Math.max(lastPrioritySourcePostAt, lastBrowserPostAt) <
-              runtimeConfig.desktopBrowserPriorityMs;
+                runtimeConfig.desktopBrowserPriorityMs;
             if (fresh) {
               res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ ok: true, ignored: true, reason: 'priority_source' }));
+              return;
+            }
+            // Пауза только что сбросила Discord — GSMTC часто ещё «Playing».
+            if (
+              msg.paused !== true &&
+              pauseClearedAtMs > 0 &&
+              Date.now() - pauseClearedAtMs < PAUSE_DESKTOP_HOLD_MS
+            ) {
+              res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: true, ignored: true, reason: 'pause_desktop_hold' }));
               return;
             }
           }
@@ -3494,6 +3523,9 @@ function runHttpServer() {
             endHoldPause;
 
           if (pausedFlag) {
+            // Сразу не восстанавливаем playing при reconnect, даже до confirm clear.
+            desiredPresence = { kind: 'clear', track: null };
+            resumePendingSinceMs = null;
             if (pausedSinceMs == null) pausedSinceMs = now;
             const pauseConfirmed =
               stuckLongEnough ||
@@ -3505,6 +3537,7 @@ function runHttpServer() {
                 clearAllPresenceTimers();
                 await clearActivity({ silent: false });
                 lastSentTrackKey = '__cleared_pause__';
+                pauseClearedAtMs = now;
                 lastSentCoverKey = '';
                 lastSentLargeText = '';
                 lastDiscordActivityAt = now;
@@ -3529,6 +3562,25 @@ function runHttpServer() {
           } else {
             pausedSinceMs = null;
             positionStuckSinceMs = null;
+            // После паузы один кадр paused=false без роста позиции — не поднимаем статус.
+            const wasClearedPause =
+              lastSentTrackKey === '__cleared_pause__' ||
+              lastSentTrackKey === '__paused__';
+            const strongResume =
+              positionAdvancing || cycleRestartDetected || timelineSeeked;
+            if (wasClearedPause && !strongResume) {
+              if (resumePendingSinceMs == null) resumePendingSinceMs = now;
+              if (now - resumePendingSinceMs < RESUME_CONFIRM_MS) {
+                lastObservedTimelineKey = key || null;
+                lastObservedElapsedSec = elapsedForDisplaySec;
+                lastObservedWallMs = now;
+                res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true, held: 'resume_confirm' }));
+                return;
+              }
+            } else if (!wasClearedPause || strongResume) {
+              resumePendingSinceMs = null;
+            }
             // Реальный уход с хвоста: перемотка/повтор в первую часть трека, не «seek» от отстающего pos.
             const seekLeavesTrackEnd =
               timelineSeeked &&

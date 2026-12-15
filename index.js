@@ -89,9 +89,12 @@ function isYandexAppMarketingTitle(title, artist, album) {
 }
 
 
+/**
+ * Как YandexMusicBetaMod: эмодзи на обеих кнопках.
+ * Если Discord отвергнет комбо — fallback на track без бана из‑за IPC.
+ */
 const DISCORD_FIXED_TRACK_BTN_LABEL = '🎵 Слушать трек';
-/** Без эмодзи на 2-й кнопке — Discord иначе часто отклоняет комбо. */
-const DISCORD_FIXED_MOD_BTN_LABEL = 'Яндекс Музыка RPC';
+const DISCORD_FIXED_MOD_BTN_LABEL = '💻 Yandex Music RPC';
 const DISCORD_FIXED_MOD_BTN_URL = 'https://github.com/pavelinbs-afk/yamusicrpc';
 
 const HTTP_PORT = 8765;
@@ -117,6 +120,11 @@ const CLIENT_SEEK_JUMP_SEC = 2.25;
 const DISCORD_PAUSED_UPDATE_INTERVAL_MS = 15000;
 /** Если Discord не отвечает на SET_ACTIVITY, иначе Promise висит навсегда и вся очередь RPC замирает. */
 const RPC_WRITE_TIMEOUT_MS = 15000;
+/**
+ * После таймаута с HTTPS-обложкой коротко уходим на ассет, потом снова пробуем URL.
+ * Раньше 30 мин — долго висела иконка приложения / плейсхолдер «?».
+ */
+const HTTPS_COVER_BLOCK_MS = 75 * 1000;
 
 let rpc = null;
 let idleTimer = null;
@@ -148,6 +156,15 @@ let clockOffsetMs = 0;
 /** Какой presence должен быть активен после реконнекта Discord RPC. */
 let desiredPresence = { kind: 'clear', track: null };
 let rpcTimeoutRecoveryInProgress = false;
+/**
+ * Текущая запись в Discord использует HTTPS largeImageKey (внешняя обложка).
+ * Нужно, чтобы на RPC_WRITE_TIMEOUT временно отключить такие обложки для этого App ID.
+ */
+let pendingRpcWriteHttpsCover = false;
+/** clientId → timestamp до которого HTTPS-обложки выключены. */
+const httpsCoverBlockedUntilByClientId = new Map();
+/** Момент ready — для диагностики; HTTPS больше не глушим grace-периодом (это давало долгую иконку приложения). */
+let rpcReadyAtMs = 0;
 /**
  * Поправка часов для Rich Presence.
  * |offset| > 10с почти всегда сбой worldtimeapi (иначе тайм-бар уезжает на десятки секунд).
@@ -608,6 +625,18 @@ function runSerializedRpcWrite(task) {
       // Не рвём очередь: таймаут → skip+reconnect; остальное → error для fallback кнопок.
       if (e && e.message === 'RPC_WRITE_TIMEOUT') {
         if (gen === rpcWriteGeneration) {
+          if (pendingRpcWriteHttpsCover) {
+            const cid = typeof getActiveClientId === 'function' ? getActiveClientId() : '';
+            if (cid) {
+              httpsCoverBlockedUntilByClientId.set(cid, Date.now() + HTTPS_COVER_BLOCK_MS);
+              log(
+                'HTTPS-обложка: таймаут SET_ACTIVITY — для App ID',
+                cid,
+                'временно ассет (~75с), потом снова URL.',
+              );
+            }
+            pendingRpcWriteHttpsCover = false;
+          }
           logErr(
             'Discord RPC: таймаут записи',
             RPC_WRITE_TIMEOUT_MS,
@@ -615,7 +644,7 @@ function runSerializedRpcWrite(task) {
           );
           forceRpcReconnectFromTimeout();
         }
-        return { skipped: true };
+        return { skipped: true, timeout: true };
       }
       return { skipped: false, error: e };
     },
@@ -691,12 +720,16 @@ function isAllowedCoverUrl(u) {
   }
 }
 
-/** Целевой размер обложки для Discord (CDN Яндекса / Deezer / iTunes). */
-const COVER_HD_SIZE = '1000x1000';
+/**
+ * Размер обложки для Discord media proxy.
+ * BetaMod шлёт 100×100; 1000×1000 у нас часто зависал (таймаут → плейсхолдер «?»).
+ * 400×400 — баланс резкости и скорости прокси.
+ */
+const COVER_HD_SIZE = '400x400';
 
 /**
- * Поднять размер в CDN-URL (%% / NxN / cover_big → HD).
- * Discord тянет external HTTPS as-is — мелкий 300×300 выглядит мыльно.
+ * Поднять размер в CDN-URL (%% / NxN / cover_big → целевой).
+ * Discord тянет external HTTPS через свой proxy — слишком большой файл = долго «?».
  */
 function upgradeCoverUrl(raw) {
   if (!raw || typeof raw !== 'string') return '';
@@ -1438,24 +1471,52 @@ function discordCoverCaption(track) {
   return discordAssetText('Яндекс.Музыка');
 }
 
+function isHttpsCoverBlockedForActiveClient() {
+  const activeId = typeof getActiveClientId === 'function' ? getActiveClientId() : '';
+  if (!activeId) return false;
+  const until = httpsCoverBlockedUntilByClientId.get(activeId) || 0;
+  if (!until) return false;
+  if (Date.now() >= until) {
+    httpsCoverBlockedUntilByClientId.delete(activeId);
+    return false;
+  }
+  return true;
+}
+
+/** Снять бан внешних обложек (после успешного HTTPS или смены App ID). */
+function clearHttpsCoverBlock(clientId) {
+  const cid = clientId || (typeof getActiveClientId === 'function' ? getActiveClientId() : '');
+  if (cid) httpsCoverBlockedUntilByClientId.delete(cid);
+}
+
 function pickLargeImage(track) {
   const coverRaw = track && track.coverUrl;
   const cover = coverRaw ? upgradeCoverUrl(coverRaw) : '';
   const caption = discordCoverCaption(track || {});
-  if (runtimeConfig.coverArtEnabled && cover && isAllowedCoverUrl(cover)) {
+  const httpsCoverBlocked = isHttpsCoverBlockedForActiveClient();
+  if (
+    runtimeConfig.coverArtEnabled &&
+    cover &&
+    isAllowedCoverUrl(cover) &&
+    !httpsCoverBlocked
+  ) {
     return { key: cover.slice(0, 512), text: caption };
   }
-  if (cover) {
+  if (cover && !httpsCoverBlocked) {
     log('DEBUG cover rejected:', { coverArtEnabled: runtimeConfig.coverArtEnabled, coverLen: cover.length, coverPrefix: cover.slice(0, 80) });
   }
-  // Ассет yandex_music_icon есть только во встроенном Application ID.
-  // На своём приложении неизвестный key ломает/прячет activity — лучше без картинки
+  // Ассет yandex_music_icon есть у основного Application ID (builtin / тот же ID в config).
+  // На чужом приложении неизвестный key ломает activity — лучше без картинки
   // или явный ключ из настроек (Rich Presence → Art Assets).
   const customAsset = (runtimeConfig.discordLargeImageKey || '').trim();
   if (customAsset) {
     return { key: customAsset.slice(0, 256), text: caption };
   }
-  if (clientIdSource(runtimeConfig) === 'builtin') {
+  const activeId = typeof getActiveClientId === 'function' ? getActiveClientId() : '';
+  if (
+    clientIdSource(runtimeConfig) === 'builtin' ||
+    activeId === BUILTIN_DISCORD_CLIENT_ID
+  ) {
     return { key: 'yandex_music_icon', text: caption };
   }
   return { key: '', text: caption };
@@ -1532,6 +1593,14 @@ let lastButtonsComboTrackUrl = '';
  * Раньше 10 мин «бан мода» после fallback на track фактически выключал 2-ю кнопку.
  */
 let modComboBlockedUntil = 0;
+
+/** Обрыв IPC / таймаут — не бан комбо кнопок (это не отказ Discord по payload). */
+function isRpcTransportError(err) {
+  const msg = err && err.message ? String(err.message) : String(err || '');
+  return /RPC_WRITE_TIMEOUT|RPC_TRANSPORT|connection closed|Could not connect|EPIPE|ENOENT|not connected|socket|disconnected|\bnull\b/i.test(
+    msg,
+  );
+}
 
 /**
  * Таймстампы для Discord Listening (type=2): нужна пара start/end (см. discord-rpc #227, Lachee).
@@ -1718,7 +1787,7 @@ async function setActivity(track) {
     if (wantButtons) {
       if (comboAllowedNow) buttonModes.push('track+mod');
       if (wantTrack) buttonModes.push('track');
-      // мод отдельно — всегда, если включён (не зависит от бана комбо)
+      // мод отдельно — только если трек выключен (не заменяет track при падении комбо)
       if (wantMod && !wantTrack) buttonModes.push('mod');
     }
 
@@ -1728,6 +1797,9 @@ async function setActivity(track) {
     let usedButtonMode = 'none';
     let lastBtnErr = null;
     let activityOk = false;
+    let triedComboThisCall = false;
+    /** Discord реально отверг payload комбо (не обрыв IPC). */
+    let comboRejectedByDiscord = false;
 
     const preferredButtonMode = () => {
       if (comboAllowedNow) return 'track+mod';
@@ -1736,33 +1808,56 @@ async function setActivity(track) {
       return 'none';
     };
 
-    const commitPayload = async () => {
+    const commitPayload = async (opts = {}) => {
+      const forceNoTimestamps = opts.forceNoTimestamps === true;
+      const httpsCover =
+        Boolean(payload.largeImageKey) && /^https:\/\//i.test(String(payload.largeImageKey));
+      pendingRpcWriteHttpsCover = httpsCover;
       const out = await runSerializedRpcWrite(() => {
         if (!rpc) return;
-        const fresh = applyFreshListeningTimestamps(payload, track, elapsedSec, totalSec);
-        usedTimestamps = fresh.timestampsOk;
+        if (forceNoTimestamps) {
+          delete payload.startTimestamp;
+          delete payload.endTimestamp;
+          usedTimestamps = false;
+        } else {
+          const fresh = applyFreshListeningTimestamps(payload, track, elapsedSec, totalSec);
+          usedTimestamps = fresh.timestampsOk;
+        }
         return rpc.setActivity(payload);
       });
+      if (out && out.timeout) {
+        pendingRpcWriteHttpsCover = false;
+        return false;
+      }
+      if (rpcWriteDidSend(out)) {
+        pendingRpcWriteHttpsCover = false;
+        if (httpsCover) clearHttpsCoverBlock();
+      }
       throwIfRpcWriteError(out);
       return rpcWriteDidSend(out);
     };
 
     if (buttonModes.length) {
       for (const mode of buttonModes) {
+        if (mode === 'track+mod') triedComboThisCall = true;
         applyDiscordButtonsToPayload(payload, trackUrl, mode);
         try {
-          if (!(await commitPayload())) continue;
+          if (!(await commitPayload())) {
+            // Таймаут/реконнект — не крутим остальные режимы кнопок на мёртвом IPC.
+            if (!rpc) break;
+            continue;
+          }
           usedButtons = true;
           usedButtonMode = mode;
           activityOk = true;
           if (tryButtonsWithTimeline) buttonsWithTimelineFailStreak = 0;
           if (mode === 'track+mod') {
             modComboBlockedUntil = 0;
-          } else if (mode === 'track' && wantMod) {
-            // Короткий cooldown только на комбо; мод отдельно не трогаем.
-            modComboBlockedUntil = Date.now() + 60 * 1000;
+          } else if (mode === 'track' && wantMod && comboRejectedByDiscord) {
+            // Бан только если Discord отверг комбо, не из‑за connection closed.
+            modComboBlockedUntil = Date.now() + 45 * 1000;
             log(
-              'Комбо «Слушать трек»+мод не принято — оставлен track. Повтор комбо через ~1 мин.',
+              'Комбо «Слушать трек»+мод не принято — оставлен track. Повтор комбо через ~45с.',
               'label=',
               DISCORD_FIXED_MOD_BTN_LABEL,
               'url=',
@@ -1773,7 +1868,30 @@ async function setActivity(track) {
         } catch (e) {
           lastBtnErr = e;
           if (mode === 'track+mod') {
-            modComboBlockedUntil = Date.now() + 60 * 1000;
+            if (isRpcTransportError(e) || !rpc) {
+              log('setActivity «Слушать трек» + мод: обрыв IPC, комбо не баним:', e && e.message ? e.message : e);
+              break;
+            }
+            // Сначала пробуем обе кнопки без тайм-бара (Discord часто режет 2 кнопки + timestamps).
+            try {
+              applyDiscordButtonsToPayload(payload, trackUrl, 'track+mod');
+              if (await commitPayload({ forceNoTimestamps: true })) {
+                usedButtons = true;
+                usedButtonMode = 'track+mod';
+                activityOk = true;
+                modComboBlockedUntil = 0;
+                log('Кнопки Discord: Слушать трек + мод (без тайм-бара, комбо с тайм-баром отклонено)');
+                break;
+              }
+            } catch (eNoTs) {
+              lastBtnErr = eNoTs;
+              if (isRpcTransportError(eNoTs) || !rpc) {
+                log('setActivity комбо без тайм-бара: обрыв IPC, не баним:', eNoTs && eNoTs.message ? eNoTs.message : eNoTs);
+                break;
+              }
+            }
+            comboRejectedByDiscord = true;
+            modComboBlockedUntil = Date.now() + 45 * 1000;
             log('setActivity «Слушать трек» + мод отклонены:', e && e.message ? e.message : e);
           } else if (mode === 'mod') {
             log('setActivity кнопка мода отклонена:', e && e.message ? e.message : e);
@@ -1790,7 +1908,57 @@ async function setActivity(track) {
       }
     }
 
-    if (!activityOk && timestampsOkPreview && wantButtons) {
+    // Обложка/asset иногда роняет весь SET_ACTIVITY (особенно на основном App ID).
+    // После таймаута IPC уже сброшен — каскад retry только спамит лог.
+    if (!activityOk && payload.largeImageKey && rpc) {
+      const prevKey = payload.largeImageKey;
+      const wasHttps = /^https:\/\//i.test(String(prevKey));
+      delete payload.largeImageKey;
+      delete payload.largeImageText;
+      log('setActivity retry без largeImageKey (было:', String(prevKey).slice(0, 64), ')');
+      try {
+        const mode = preferredButtonMode();
+        if (mode !== 'none') applyDiscordButtonsToPayload(payload, trackUrl, mode);
+        else stripDiscordButtonsFromPayload(payload);
+        if (await commitPayload()) {
+          activityOk = true;
+          usedButtons = mode !== 'none';
+          usedButtonMode = mode === 'none' ? 'none' : mode;
+          if (wasHttps) {
+            const cid = getActiveClientId();
+            if (cid) {
+              httpsCoverBlockedUntilByClientId.set(cid, Date.now() + HTTPS_COVER_BLOCK_MS);
+              log('HTTPS-обложка отклонена Discord — временно ассет/без картинки для App ID', cid);
+            }
+          }
+        }
+      } catch (eImg) {
+        lastBtnErr = eImg;
+        // Вернём asset основного ID, если был HTTPS cover.
+        if (rpc && getActiveClientId() === BUILTIN_DISCORD_CLIENT_ID) {
+          payload.largeImageKey = 'yandex_music_icon';
+          payload.largeImageText = discordAssetText(img.text || 'Яндекс.Музыка');
+          try {
+            if (await commitPayload()) {
+              activityOk = true;
+              usedButtons = preferredButtonMode() !== 'none';
+              usedButtonMode = preferredButtonMode();
+              log('setActivity ok с ассетом yandex_music_icon');
+              if (wasHttps) {
+                httpsCoverBlockedUntilByClientId.set(
+                  BUILTIN_DISCORD_CLIENT_ID,
+                  Date.now() + HTTPS_COVER_BLOCK_MS,
+                );
+              }
+            }
+          } catch (eAsset) {
+            lastBtnErr = eAsset;
+          }
+        }
+      }
+    }
+
+    if (!activityOk && rpc && timestampsOkPreview && wantButtons) {
       stripDiscordButtonsFromPayload(payload);
       usedButtons = false;
       usedButtonMode = 'none';
@@ -1798,8 +1966,8 @@ async function setActivity(track) {
         if (await commitPayload()) {
           activityOk = true;
           buttonsWithTimelineFailStreak += 1;
-          if (wantMod) {
-            modComboBlockedUntil = Date.now() + 60 * 1000;
+          if (triedComboThisCall) {
+            modComboBlockedUntil = Date.now() + 45 * 1000;
           }
           if (buttonsWithTimelineFailStreak >= 2) {
             buttonsWithTimelineBlockedUntil = Date.now() + 10 * 60 * 1000;
@@ -1815,16 +1983,13 @@ async function setActivity(track) {
           usedButtons = true;
           usedButtonMode = mode;
         }
-        const out = await runSerializedRpcWrite(() => {
-          if (!rpc) return;
-          delete payload.startTimestamp;
-          delete payload.endTimestamp;
-          return rpc.setActivity(payload);
-        });
-        throwIfRpcWriteError(out);
-        activityOk = rpcWriteDidSend(out);
+        try {
+          activityOk = rpc ? await commitPayload({ forceNoTimestamps: true }) : false;
+        } catch (e3) {
+          lastBtnErr = e3;
+        }
       }
-    } else if (!activityOk && timestampsOkPreview) {
+    } else if (!activityOk && rpc && timestampsOkPreview) {
       log('setActivity с тайм-баром failed, retry without timestamps:', lastBtnErr && lastBtnErr.message);
       usedTimestamps = false;
       const mode = preferredButtonMode();
@@ -1833,14 +1998,11 @@ async function setActivity(track) {
         usedButtons = true;
         usedButtonMode = mode;
       }
-      const out = await runSerializedRpcWrite(() => {
-        if (!rpc) return;
-        delete payload.startTimestamp;
-        delete payload.endTimestamp;
-        return rpc.setActivity(payload);
-      });
-      throwIfRpcWriteError(out);
-      activityOk = rpcWriteDidSend(out);
+      try {
+        activityOk = await commitPayload({ forceNoTimestamps: true });
+      } catch (e4) {
+        lastBtnErr = e4;
+      }
     } else if (!activityOk && lastBtnErr) {
       throw lastBtnErr;
     }
@@ -1970,6 +2132,10 @@ function initDiscordRpc(timeoutMs = 20000) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      rpcReadyAtMs = Date.now();
+      // После реконнекта снова пробуем две кнопки и HTTPS-обложку.
+      modComboBlockedUntil = 0;
+      clearHttpsCoverBlock();
       if (msg) log(msg);
       else log('Discord RPC подключён.');
       resolve();
@@ -2009,6 +2175,7 @@ function initDiscordRpc(timeoutMs = 20000) {
 /** Переподключение к Discord с новым Application ID (после смены в настройках). */
 async function reconnectDiscordWithNewClientId() {
   log('Application ID изменён → переподключаю Discord RPC…');
+  httpsCoverBlockedUntilByClientId.clear();
   try {
     if (rpc) {
       try { await clearActivity({ silent: true }); } catch (_) {}
@@ -3124,7 +3291,8 @@ function runHttpServer() {
             return;
           }
           let trackUrl = normalizeTrackUrl(msg.url);
-          if (!trackUrl && src === 'desktop') {
+          // Client тоже: без album/track id в meta кнопка «Слушать трек» пропадалa.
+          if (!trackUrl && (src === 'desktop' || src === 'client' || src === 'browser')) {
             const q = `${title} ${artist}`.trim();
             if (q) {
               trackUrl = `https://music.yandex.ru/search?text=${encodeURIComponent(q)}`;
@@ -3664,8 +3832,14 @@ function runHttpServer() {
             const needTimelineEndFix = false;
             const needTimelineRestoreFix = !timelineAtEnd && wasTimelineAtEnd && !nearTrackEnd;
             const needCycleRestartFix = cycleRestartDetected;
-            const nextCoverKey =
-              coverUrl && isAllowedCoverUrl(coverUrl) ? coverUrl.slice(0, 512) : '';
+            // Сравниваем с тем, что реально уйдёт в Discord (с учётом бана HTTPS → ассет),
+            // иначе при бане needCoverFix вечно true и спамим setActivity иконкой приложения.
+            const nextCoverKey = pickLargeImage({
+              title,
+              artist,
+              album,
+              coverUrl,
+            }).key || '';
             const needCoverFix = Boolean(nextCoverKey) && nextCoverKey !== lastSentCoverKey;
             const nextLargeText = discordCoverCaption({ title, artist, album, coverUrl });
             const needCaptionFix = Boolean(nextLargeText) && nextLargeText !== lastSentLargeText;
